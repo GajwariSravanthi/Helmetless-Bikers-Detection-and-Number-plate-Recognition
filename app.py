@@ -9,7 +9,7 @@ from detector import (
     analyze_image,
     detect_bike_only,
     detect_helmet_only,
-    load_models,
+    ensure_all_weights,
     load_ocr_engine,
 )
 
@@ -61,8 +61,9 @@ st.markdown(
 
 
 @st.cache_resource
-def get_models():
-    return load_models(BASE_DIR)
+def prepare_weights():
+    ensure_all_weights(BASE_DIR)
+    return True
 
 
 @st.cache_resource
@@ -81,9 +82,8 @@ st.markdown(
 )
 
 try:
-    with st.spinner("Loading YOLOv3 and OCR models..."):
-        models = get_models()
-        ocr_engine = get_ocr()
+    with st.spinner("Checking model weights..."):
+        prepare_weights()
 except FileNotFoundError as exc:
     st.error(str(exc))
     st.info(
@@ -141,7 +141,7 @@ with b3:
 
 if run_stage1:
     with st.spinner("Detecting motorbike & person..."):
-        s1 = detect_bike_only(image_bgr, models)
+        s1 = detect_bike_only(image_bgr, BASE_DIR)
         st.session_state["stage1"] = s1
         st.session_state["stage2"] = None
         if s1["bike_detected"]:
@@ -163,7 +163,7 @@ if run_stage2:
         st.error("Person & Motor bike not detected in uploaded image.")
     else:
         with st.spinner("Detecting helmet & reading license plate..."):
-            s2 = detect_helmet_only(image_bgr, models, ocr_engine, helmet_conf_threshold=helmet_conf_thr)
+            s2 = detect_helmet_only(image_bgr, BASE_DIR, get_ocr(), helmet_conf_threshold=helmet_conf_thr)
             st.session_state["stage2"] = s2
             logs = [f"File: {image_name}", "Stage 1: Motorbike & Person detected."]
             if s2["helmet_detected"]:
@@ -179,7 +179,7 @@ if run_stage2:
 
 if run_full:
     with st.spinner("Running full detection & OCR pipeline..."):
-        res = analyze_image(image_bgr, models, ocr_engine, helmet_conf_threshold=helmet_conf_thr)
+        res = analyze_image(image_bgr, BASE_DIR, get_ocr(), helmet_conf_threshold=helmet_conf_thr)
         st.session_state["stage1"] = {
             "bike_detected": res["bike_detected"],
             "bike_image": res["bike_image"],

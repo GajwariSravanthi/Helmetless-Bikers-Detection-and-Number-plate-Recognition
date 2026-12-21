@@ -1,3 +1,4 @@
+import gc
 import os
 import re
 import shutil
@@ -38,15 +39,25 @@ def ensure_weights(local_path: str, env_var: str) -> str:
     )
 
 
-def load_models(base_dir: str = "."):
-    """Load COCO YOLOv3 (person/motorbike) and custom YOLOv3 (helmet)."""
+def ensure_all_weights(base_dir: str = "."):
+    """Ensure both YOLOv3 weight files exist locally or download via Secrets/env."""
+    ensure_weights(
+        os.path.join(base_dir, "yolov3model", "yolov3.weights"),
+        "YOLO_WEIGHTS_URL",
+    )
+    ensure_weights(
+        os.path.join(base_dir, "Models", "yolov3-obj_2400.weights"),
+        "HELMET_WEIGHTS_URL",
+    )
+
+
+def _load_coco_net(base_dir: str = "."):
     coco_labels_path = os.path.join(base_dir, "yolov3model", "yolov3-labels")
     coco_cfg_path = os.path.join(base_dir, "yolov3model", "yolov3.cfg")
     coco_weights_path = ensure_weights(
         os.path.join(base_dir, "yolov3model", "yolov3.weights"),
         "YOLO_WEIGHTS_URL",
     )
-
     with open(coco_labels_path, "r", encoding="utf-8") as f:
         coco_labels = f.read().strip().split("\n")
 
@@ -58,14 +69,16 @@ def load_models(base_dir: str = "."):
         coco_all_layers[int(i) - 1]
         for i in np.array(coco_net.getUnconnectedOutLayers()).flatten()
     ]
+    return coco_net, coco_out_layers, coco_labels
 
+
+def _load_helmet_net(base_dir: str = "."):
     helmet_names_path = os.path.join(base_dir, "Models", "obj.names")
     helmet_cfg_path = os.path.join(base_dir, "Models", "yolov3-obj.cfg")
     helmet_weights_path = ensure_weights(
         os.path.join(base_dir, "Models", "yolov3-obj_2400.weights"),
         "HELMET_WEIGHTS_URL",
     )
-
     with open(helmet_names_path, "r", encoding="utf-8") as f:
         helmet_classes = f.read().rstrip("\n").split("\n")
 
@@ -77,15 +90,7 @@ def load_models(base_dir: str = "."):
         helmet_all_layers[int(i) - 1]
         for i in np.array(helmet_net.getUnconnectedOutLayers()).flatten()
     ]
-
-    return {
-        "coco_labels": coco_labels,
-        "coco_net": coco_net,
-        "coco_out_layers": coco_out_layers,
-        "helmet_classes": helmet_classes,
-        "helmet_net": helmet_net,
-        "helmet_out_layers": helmet_out_layers,
-    }
+    return helmet_net, helmet_out_layers, helmet_classes
 
 
 def load_ocr_engine():
@@ -331,36 +336,45 @@ def detect_and_read_plate(image_bgr: np.ndarray, draw_on: np.ndarray, ocr_engine
     return plate_text, engine_name, plate_crop
 
 
-def detect_bike_only(image_bgr: np.ndarray, models: dict):
-    """Stage 1: Detect motorbike and person using COCO YOLOv3."""
+def detect_bike_only(image_bgr: np.ndarray, base_dir: str = "."):
+    """Stage 1: Detect motorbike and person using COCO YOLOv3 (low-memory)."""
     h, w = image_bgr.shape[:2]
     bike_frame = image_bgr.copy()
-    bike_frame, bike_found = detectObject(
-        models["coco_net"],
-        models["coco_out_layers"],
-        h,
-        w,
-        bike_frame,
-        (0, 255, 0),
-        models["coco_labels"],
-        0,
-    )
+    coco_net, coco_out_layers, coco_labels = _load_coco_net(base_dir)
+    try:
+        bike_frame, bike_found = detectObject(
+            coco_net,
+            coco_out_layers,
+            h,
+            w,
+            bike_frame,
+            (0, 255, 0),
+            coco_labels,
+            0,
+        )
+    finally:
+        del coco_net
+        gc.collect()
     return {
         "bike_detected": bike_found == 1,
         "bike_image": bike_frame,
     }
 
 
-def detect_helmet_only(image_bgr: np.ndarray, models: dict, ocr_engine, helmet_conf_threshold: float = 0.90):
-    """Stage 2: Detect helmet compliance and run license plate OCR if missing."""
+def detect_helmet_only(image_bgr: np.ndarray, base_dir: str = ".", ocr_engine=None, helmet_conf_threshold: float = 0.90):
+    """Stage 2: Detect helmet compliance and run license plate OCR if missing (low-memory)."""
     h, w = image_bgr.shape[:2]
     result_frame = image_bgr.copy()
-    blob = cv.dnn.blobFromImage(result_frame, 1 / 255.0, (INP_WIDTH, INP_HEIGHT), [0, 0, 0], 1, crop=False)
-    helmet_net = models["helmet_net"]
-    helmet_net.setInput(blob)
-    outs = helmet_net.forward(models["helmet_out_layers"])
-    t, _ = helmet_net.getPerfProfile()
-    inference_ms = t * 1000.0 / cv.getTickFrequency()
+    helmet_net, helmet_out_layers, helmet_classes = _load_helmet_net(base_dir)
+    try:
+        blob = cv.dnn.blobFromImage(result_frame, 1 / 255.0, (INP_WIDTH, INP_HEIGHT), [0, 0, 0], 1, crop=False)
+        helmet_net.setInput(blob)
+        outs = helmet_net.forward(helmet_out_layers)
+        t, _ = helmet_net.getPerfProfile()
+        inference_ms = t * 1000.0 / cv.getTickFrequency()
+    finally:
+        del helmet_net
+        gc.collect()
 
     class_ids, confidences, boxes = [], [], []
     for out in outs:
@@ -380,7 +394,6 @@ def detect_helmet_only(image_bgr: np.ndarray, models: dict, ocr_engine, helmet_c
                 boxes.append([left, top, bw, bh])
 
     indices = cv.dnn.NMSBoxes(boxes, confidences, CONF_THRESHOLD, NMS_THRESHOLD)
-    helmet_classes = models["helmet_classes"]
     helmet_verified = False
     best_helmet_conf = 0.0
 
@@ -410,6 +423,8 @@ def detect_helmet_only(image_bgr: np.ndarray, models: dict, ocr_engine, helmet_c
     plate_crop = None
     if not helmet_verified:
         cv.putText(result_frame, "Helmet Not detected", (10, 35), cv.FONT_HERSHEY_SIMPLEX, 0.85, (0, 0, 255), 2)
+        if ocr_engine is None:
+            ocr_engine = load_ocr_engine()
         plate_text, ocr_info, plate_crop = detect_and_read_plate(image_bgr, result_frame, ocr_engine)
 
     return {
@@ -423,9 +438,9 @@ def detect_helmet_only(image_bgr: np.ndarray, models: dict, ocr_engine, helmet_c
     }
 
 
-def analyze_image(image_bgr: np.ndarray, models: dict, ocr_engine, helmet_conf_threshold: float = 0.90):
-    """Run full bike/person -> helmet -> license plate OCR pipeline on a BGR image."""
-    stage1 = detect_bike_only(image_bgr, models)
+def analyze_image(image_bgr: np.ndarray, base_dir: str = ".", ocr_engine=None, helmet_conf_threshold: float = 0.90):
+    """Run full bike/person -> helmet -> license plate OCR pipeline sequentially."""
+    stage1 = detect_bike_only(image_bgr, base_dir)
     if not stage1["bike_detected"]:
         return {
             "bike_detected": False,
@@ -439,7 +454,7 @@ def analyze_image(image_bgr: np.ndarray, models: dict, ocr_engine, helmet_conf_t
             "result_image": stage1["bike_image"],
         }
 
-    stage2 = detect_helmet_only(image_bgr, models, ocr_engine, helmet_conf_threshold=helmet_conf_threshold)
+    stage2 = detect_helmet_only(image_bgr, base_dir, ocr_engine, helmet_conf_threshold=helmet_conf_threshold)
     return {
         "bike_detected": True,
         "helmet_detected": stage2["helmet_detected"],
